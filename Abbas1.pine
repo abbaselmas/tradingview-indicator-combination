@@ -1,5 +1,7 @@
 //@version=6
-indicator(title='Range | Blocks | NYOpens | Weekendicator | CME | BPR', shorttitle="Abbas1", overlay=true, precision=4, max_bars_back=1000, max_lines_count=500)
+// calc_bars_count: only the most recent N bars are calculated (adds a "Calculated bars" field in Settings).
+// This is the main lever against the 0.5 s execution limit of the free plan; raise it if you need more history.
+indicator(title='Range | Blocks | NYOpens | Weekendicator | CME | BPR', shorttitle="Abbas1", overlay=true, precision=4, max_bars_back=1000, max_lines_count=500, calc_bars_count=3000)
 
 // ════════════════════════════════════════════════════════════════════════════
 // BOLLINGER BANDS
@@ -175,6 +177,8 @@ if barstate.isconfirmed
 				array.push(long_boxes, box.new(left=pvl2_time_0, top=box_top, right=bar_index, bottom=box_bottom, bgcolor=box_sv ? u_d : na, border_color=na, extend=extend.right))
 				htcmrll_price := na
 	// Optimize: Cache array sizes and pivot values
+	// Boxes/lines removed automatically by TradingView's drawing limits return na; they are dropped from the
+	// arrays so these loops do not grow forever (that growth was the main per-bar cost on long histories).
 	int short_boxes_size = array.size(short_boxes)
 	if short_boxes_size > 0
 		float pvh1_val = array.get(pvh1_price, 0)
@@ -183,6 +187,12 @@ if barstate.isconfirmed
 			tbox = array.get(short_boxes, i)
 			top = box.get_top(tbox)
 			bottom = box.get_bottom(tbox)
+			if na(top)
+				array.remove(short_boxes, i)
+				if msb_sv
+					line.delete(array.get(bear_bos_lines, i))
+					array.remove(bear_bos_lines, i)
+				continue
 			if pvh1_val > bottom and box_sv
 				box.set_bgcolor(tbox, t_s)
 			if pvl1_val > top
@@ -203,6 +213,12 @@ if barstate.isconfirmed
 			lbox = array.get(long_boxes, i)
 			top = box.get_top(lbox)
 			bottom = box.get_bottom(lbox)
+			if na(top)
+				array.remove(long_boxes, i)
+				if msb_sv
+					line.delete(array.get(bull_bos_lines, i))
+					array.remove(bull_bos_lines, i)
+				continue
 			if pvl1_val < top and box_sv
 				box.set_bgcolor(lbox, t_d)
 			if pvh1_val < bottom
@@ -223,6 +239,9 @@ if barstate.isconfirmed
 			tbox = array.get(m_short_boxes, i)
 			top = box.get_top(tbox)
 			bottom = box.get_bottom(tbox)
+			if na(top)
+				array.remove(m_short_boxes, i)
+				continue
 			if pvh1_val > bottom
 				box.set_bgcolor(tbox, t_b)
 			if pvl1_val > top
@@ -237,6 +256,9 @@ if barstate.isconfirmed
 			lbox = array.get(m_long_boxes, i)
 			top = box.get_top(lbox)
 			bottom = box.get_bottom(lbox)
+			if na(top)
+				array.remove(m_long_boxes, i)
+				continue
 			if pvl1_val < top
 				box.set_bgcolor(lbox, t_b)
 			if pvh1_val < bottom
@@ -278,7 +300,8 @@ if barstate.isconfirmed
 			range_l = array.get(range_l_lines, i)
 			bottom = line.get_y1(range_l)
 			
-			if pvh1_val < bottom or pvl1_val > top
+			bool range_gone = na(top) or na(bottom)  // removed by the line limit: just forget it
+			if range_gone or pvh1_val < bottom or pvl1_val > top
 				line.delete(range_h)
 				array.remove(range_h_lines, i)
 				line.delete(range_l)
@@ -291,8 +314,9 @@ if barstate.isconfirmed
 					array.remove(range_25_lines, i)
 					line.delete(array.get(range_75_lines, i))
 					array.remove(range_75_lines, i)
-				last_range_h := na
-				last_range_l := na
+				if not range_gone
+					last_range_h := na
+					last_range_l := na
 
 // ════════════════════════════════════════════════════════════════════════════
 // NEW YORK OPENS
@@ -469,9 +493,11 @@ mode = input.string(
      tooltip="In Mode 1 the closing price is determined in the current symbol but with the trading hours from the CME futures contract. Mode 2 and 3 obtain the price directly from the CME futures contract and paint it in the chart of the current symbol. But note, that modes 2 and 3 may not give you the expected result, due to price differences in futures and spot prices.",
      group="CME gap")
 
-// Optimize: Only request security data if needed
-cme = mode == "2 - CME original close price" ? request.security("CME:BTC1!", "60", close) : na
-cmeSettlement = mode == "3 - CME settlement price" ? request.security("CME:BTC1!", "D", close, lookahead=barmerge.lookahead_on) : na
+// Mode 1 uses the chart's own close[1] (no request.security call at all in Pine v6);
+// mode 2 reads CME 1H closes, mode 3 reads the CME daily settlement.
+bool cme_mode1 = mode == "1 - Close from current symbol"
+bool cme_mode3 = mode == "3 - CME settlement price"
+float cmeRequested = cme_mode1 ? na : request.security("CME:BTC1!", cme_mode3 ? "D" : "60", close, lookahead = cme_mode3 ? barmerge.lookahead_on : barmerge.lookahead_off)
 
 // Function to get Friday closing price according to CME trading hours
 getCloseCME() =>
@@ -486,7 +512,7 @@ getCloseCME() =>
     bool is_friday_close = cme_closed and not cme_closed[1]
 
     if is_friday_close
-        cmeClose := mode == "1 - Close from current symbol" ? close[1] : mode == "2 - CME original close price" ? cme : cmeSettlement
+        cmeClose := cme_mode1 ? close[1] : cmeRequested
 
     showLine := cme_closed ? 1 : 0
 

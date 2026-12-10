@@ -1,9 +1,8 @@
 //@version=6
-indicator(title='PVP | Key Levels', shorttitle='Abbas3', overlay=true, max_bars_back=500, max_boxes_count=500, max_lines_count=500, max_labels_count=500)
+// calc_bars_count: only the most recent N bars are calculated (adds a "Calculated bars" field in Settings).
+// This is the main lever against the 0.5 s execution limit of the free plan; raise it if you need more history.
+indicator(title='PVP | Key Levels', shorttitle='Abbas3', overlay=true, max_bars_back=500, max_boxes_count=500, max_lines_count=500, max_labels_count=500, calc_bars_count=3000)
 
-// Optimize: Cache commonly used values
-priceTxt = str.tostring(close, format.mintick)
-tickerTxt = syminfo.ticker
 
 // ════════════════════════════════════════════════════════════════════════════
 // HELPER FUNCTIONS
@@ -25,17 +24,16 @@ f_drawLabelX(_x, _y, _text, _xloc, _yloc, _color, _style, _textcolor, _size, _te
     label.set_xy(id, _x, _y)
     label.set_text(id, _text)
     label.set_tooltip(id, _tooltip)
-f_getHighLow(_len, _calc, _offset) =>
-    if _calc
-        htf_l = low [_offset]
-        htf_h = high[_offset]
-        vol   = 0.
-        if _len > 0
-            for x = 0 to _len - 1
-                htf_l := math.min(low [_offset + x], htf_l)
-                htf_h := math.max(high[_offset + x], htf_h)
-                vol += volume[_offset + x]
-        [htf_h, htf_l, vol]
+// Exact high/low over a lookback window. Only used as a fallback when a period is longer than the history buffer;
+// normally the period high/low is tracked incrementally (see VOLUME PROFILE CALCULATIONS).
+f_getHighLow(int _len, int _offset) =>
+    float htf_l = low [_offset]
+    float htf_h = high[_offset]
+    if _len > 0
+        for x = 0 to _len - 1
+            htf_l := math.min(low [_offset + x], htf_l)
+            htf_h := math.max(high[_offset + x], htf_h)
+    [htf_h, htf_l]
 // Distribute one bar's volume over the profile rows it overlaps (visits only those rows, not all of them)
 f_addBarVolume(array<float> store, float barHigh, float barLow, float barVolume, float pLow, float pStep, int levels) =>
     float candleSize = barHigh - barLow
@@ -66,7 +64,10 @@ f_checkBreaches(arrayOfLines, extend) =>
             float lineLevel = line.get_y1(currentLine)
             bool lineWasCrossed = math.sign(close[1] - lineLevel) != math.sign(close - lineLevel)
             bool lineWasTouched = math.sign(close[1] - lineLevel) != math.sign(low - lineLevel) or math.sign(close[1] - lineLevel) != math.sign(high - lineLevel)
-            if lineWasCrossed and extend == 'Until Bar Cross'
+            if na(lineLevel)
+                // line was removed by the 500-line limit: drop it so this per-bar loop does not keep growing
+                array.remove(arrayOfLines, lineNo)
+            else if lineWasCrossed and extend == 'Until Bar Cross'
                 array.remove(arrayOfLines, lineNo)
             else if lineWasTouched and extend == 'Until Bar Touch'
                 array.remove(arrayOfLines, lineNo)
@@ -84,6 +85,8 @@ f_checkBreaches_alert(arrayOfLines, extend) =>
                 float lineLevel = line.get_y1(currentLine)
                 bool lineWasCrossed = math.sign(close[1] - lineLevel) != math.sign(close - lineLevel)
                 bool lineWasTouched = math.sign(close[1] - lineLevel) != math.sign(low - lineLevel) or math.sign(close[1] - lineLevel) != math.sign(high - lineLevel) 
+                if na(lineLevel)
+                    continue  // auto-removed line, pruned by f_checkBreaches
                 if lineWasCrossed
                     poc_alert_id := 1
                     break  // Optimize: Exit early
@@ -108,6 +111,7 @@ isValueArea       = input.float(68, "Value Area Volume %", minval = 0, maxval = 
 profileLevels     = input.int(200, 'Number of Rows' , minval = 50, maxval = 400 , step = 10      , group = group_volume_profile)
 profilePlacement  = input.string('Left', 'Placement', options = ['Right', 'Left', 'Next Period'] , group = group_volume_profile)
 profileWidth      = input.int(50, 'Profile Width %', minval = 0, maxval = 100                    , group = group_volume_profile) / 100
+vpHistory         = input.int(2, 'Past Profiles to Draw', minval = 0, maxval = 10                , group = group_volume_profile, tooltip = 'How many completed period profiles (boxes) are drawn. Older ones would be removed by the 500-box limit anyway, so skipping them saves execution time. POC lines (nPOCs) are still calculated for every period.')
 
 tooltip_poc       = 'Point of Control (POC) - The price level for the time period with the highest traded volume'
 pointOfControl    = input.bool(true, 'Point of Control (PoC)'                       , inline='PoC', group = group_volume_profile, tooltip = tooltip_poc)
@@ -154,7 +158,7 @@ max_bars_back(high, 5000)
 max_bars_back(low, 5000)
 max_bars_back(volume, 5000)
 max_bars_back(nzVolume, 5000)
-array<float> volumeStorageT = array.new_float(profileLevels + 1, 0.)
+var array<float> volumeStorageT = array.new_float(profileLevels + 1, 0.)  // reused (cleared before each use) instead of allocated on every bar
 var array<line> a_poc_lines = array.new_line()
 var int x1 = 0
 var int x2 = 0
@@ -169,29 +173,54 @@ var float pval = 0.
 // ════════════════════════════════════════════════════════════════════════════
 // A new period starts whenever the periodic timeframe bar changes (works for any TF: 4H, D, 2W, 3M, 12M, ...)
 bool bar_start = timeframe.change(periodic_tf)
-var int period_start_bar = 0
+// With calc_bars_count, execution starts mid-chart (bar_index > 0). Anchor both to the first executed bar.
+var int first_calc_bar = bar_index
+var int period_start_bar = bar_index
+// Running high/low of the current period, updated incrementally. This replaces the per-period lookback loop
+// and the variable-length ta.highest/ta.lowest calls that rescanned the whole period on every bar.
+var float period_hi = na
+var float period_lo = na
+float priceHighest = na
+float priceLowest = na
 int profileLength = 0
 if bar_start
-    profileLength := math.min(bar_index - period_start_bar, MAX_PROFILE_BARS)  // bars in the period that just ended
+    int fullLength = bar_index - period_start_bar
+    profileLength := math.min(fullLength, MAX_PROFILE_BARS)  // bars in the period that just ended
+    if fullLength > MAX_PROFILE_BARS
+        // Rare: period longer than the history buffer, use the exact (clamped) window
+        [hh, ll] = f_getHighLow(profileLength, 1)
+        priceHighest := hh
+        priceLowest := ll
+    else
+        priceHighest := period_hi
+        priceLowest := period_lo
     period_start_bar := bar_index
+    period_hi := high
+    period_lo := low
+else
+    period_hi := na(period_hi) ? high : math.max(period_hi, high)
+    period_lo := na(period_lo) ? low : math.min(period_lo, low)
 bool proceed = bar_start
 
 if proceed
     x1 := x2
     x2 := bar_index
 
-[priceHighest, priceLowest, tradedVolume] = f_getHighLow(profileLength, proceed, 1)
 float priceStep = (priceHighest - priceLowest) / profileLevels
+// Only the most recent completed profiles are drawn (realtime bars always qualify)
+bool drawThisProfile = vpHistory > 0 and (last_bar_index - bar_index) < (vpHistory + 0.5) * profileLength
 
 // Optimize: Combine conditions and cache common checks
-if proceed and nzVolume > 0 and priceStep > 0 and bar_index > profileLength and profileLength > 0
+if proceed and nzVolume > 0 and priceStep > 0 and (bar_index - first_calc_bar) > profileLength and profileLength > 0
+    array.fill(volumeStorageT, 0.)
     for barIndex = 1 to profileLength
         f_addBarVolume(volumeStorageT, high[barIndex], low[barIndex], nzVolume[barIndex], priceLowest, priceStep, profileLevels)
-    pocLevel          = array.indexof(volumeStorageT, array.max(volumeStorageT))
+    float maxVol      = array.max(volumeStorageT)
+    int pocLvl        = array.indexof(volumeStorageT, maxVol)
     totalVolumeTraded = array.sum(volumeStorageT) * isValueArea
-    valueArea         = array.get(volumeStorageT, pocLevel)
-    levelAbovePoc    := pocLevel
-    levelBelowPoc    := pocLevel
+    valueArea         = array.get(volumeStorageT, pocLvl)
+    levelAbovePoc    := pocLvl
+    levelBelowPoc    := pocLvl
     while valueArea < totalVolumeTraded
         if levelBelowPoc == 0 and levelAbovePoc == profileLevels - 1
             break
@@ -209,29 +238,33 @@ if proceed and nzVolume > 0 and priceStep > 0 and bar_index > profileLength and 
         else
             valueArea     += volumeBelowPoc
             levelBelowPoc -= 1
-    for level = 0 to profileLevels - 1
-        if volumeProfile
-            startBoxIndex = profilePlacement == 'Right' ? bar_index - int(array.get(volumeStorageT, level) / array.max(volumeStorageT) * profileLength * profileWidth) : profilePlacement == 'Left' ? bar_index - profileLength : bar_index
-            endBoxIndex   = profilePlacement == 'Right' ? bar_index  :  startBoxIndex + int( array.get(volumeStorageT, level) / array.max(volumeStorageT) * profileLength * profileWidth)
+    if volumeProfile and drawThisProfile and maxVol > 0
+        for level = 0 to profileLevels - 1
+            float lvlVol  = array.get(volumeStorageT, level)
+            startBoxIndex = profilePlacement == 'Right' ? bar_index - int(lvlVol / maxVol * profileLength * profileWidth) : profilePlacement == 'Left' ? bar_index - profileLength : bar_index
+            endBoxIndex   = profilePlacement == 'Right' ? bar_index  :  startBoxIndex + int(lvlVol / maxVol * profileLength * profileWidth)
             f_drawOnlyBoxX(startBoxIndex, priceLowest + (level + 0.1) * priceStep, endBoxIndex, priceLowest + (level + 0.9) * priceStep, level >= levelBelowPoc and level <= levelAbovePoc ? totalVolumeColor : vaVolumeColor, 1, line.style_solid)
-    if backgroundFill
+    if backgroundFill and drawThisProfile
         f_drawOnlyBoxX(bar_index - profileLength, priceHighest, bar_index - 1, priceLowest, backgroundColor, 1, line.style_dotted)
+    float pocPrice = priceLowest + (pocLvl + 0.5) * priceStep
     if pointOfControl
-        array.push(a_poc_lines, line.new(bar_index - profileLength, priceLowest + (array.indexof(volumeStorageT, array.max(volumeStorageT)) + 0.5) * priceStep, bar_index, priceLowest + (array.indexof(volumeStorageT, array.max(volumeStorageT)) + 0.5) * priceStep, color=pocColor, width = pocWidth))
-    vah = f_drawOnlyLineX(bar_index - profileLength, priceLowest + (levelAbovePoc + 1.00) * priceStep, bar_index-1, priceLowest + (levelAbovePoc + 1.00) * priceStep, xloc.bar_index, extend.none, valueAreaHigh ? vahColor : #00000000, line.style_solid, 2)
-    val = f_drawOnlyLineX(bar_index - profileLength, priceLowest + (levelBelowPoc + 0.00) * priceStep, bar_index-1, priceLowest + (levelBelowPoc + 0.00) * priceStep, xloc.bar_index, extend.none, valueAreaLow  ? valColor : #00000000, line.style_solid, 2)
-    if vaBackground
-        linefill.new(vah, val, vaBackgroundColor)
-    pPOC := priceLowest + (array.indexof(volumeStorageT, array.max(volumeStorageT)) + 0.5) * priceStep
+        array.push(a_poc_lines, line.new(bar_index - profileLength, pocPrice, bar_index, pocPrice, color=pocColor, width = pocWidth))
+    // VAH/VAL lines are only created when visible (they used to be drawn transparent and consumed the 500-line pool shared with nPOCs)
+    if valueAreaHigh or valueAreaLow or vaBackground
+        vah = f_drawOnlyLineX(bar_index - profileLength, priceLowest + (levelAbovePoc + 1.00) * priceStep, bar_index-1, priceLowest + (levelAbovePoc + 1.00) * priceStep, xloc.bar_index, extend.none, valueAreaHigh ? vahColor : #00000000, line.style_solid, 2)
+        val = f_drawOnlyLineX(bar_index - profileLength, priceLowest + (levelBelowPoc + 0.00) * priceStep, bar_index-1, priceLowest + (levelBelowPoc + 0.00) * priceStep, xloc.bar_index, extend.none, valueAreaLow  ? valColor : #00000000, line.style_solid, 2)
+        if vaBackground
+            linefill.new(vah, val, vaBackgroundColor)
+    pPOC := pocPrice
     pvah := priceLowest + (levelAbovePoc + 1.00) * priceStep
     pval := priceLowest + (levelBelowPoc + 0.00) * priceStep
 
-current_start = ta.barssince(bar_start)
+int current_start = bar_index - period_start_bar  // replaces ta.barssince(bar_start)
 
 var a_profileD    = array.new_box()
 profileLength    := math.min(current_start, MAX_PROFILE_BARS)
-priceHighest     := ta.highest(high, profileLength > 0 ? profileLength + 1 : 1)
-priceLowest      := ta.lowest (low , profileLength > 0 ? profileLength + 1 : 1)
+priceHighest     := period_hi  // running high/low of the current period (was a variable-length ta.highest/ta.lowest)
+priceLowest      := period_lo
 priceStep        := (priceHighest - priceLowest) / profileLevels
 var pocLevel      = 0
 
@@ -240,6 +273,7 @@ var pocLevel      = 0
 bool dvp_paths = show_dpoc or show_dvah or show_dval
 var linefill dvp_va_fill = na
 if nzVolume > 0 and profileLength > 0 and priceStep > 0 and show_dvp and (barstate.islast or dvp_paths)
+    array.fill(volumeStorageT, 0.)
     for barIndex = 0 to profileLength
         f_addBarVolume(volumeStorageT, high[barIndex], low[barIndex], nzVolume[barIndex], priceLowest, priceStep, profileLevels)
     pocLevel          := array.indexof(volumeStorageT, array.max(volumeStorageT))
@@ -284,9 +318,14 @@ if nzVolume > 0 and profileLength > 0 and priceStep > 0 and show_dvp and (barsta
         if vaBackground and na(dvp_va_fill)
             dvp_va_fill := linefill.new(vah, val, vaBackgroundColor)
 
-DPoC = priceLowest + (array.indexof(volumeStorageT, array.max(volumeStorageT)) + .50) * priceStep
-DVAH = priceLowest + (levelAbovePoc + 1.00) * priceStep
-DVAL = priceLowest + (levelBelowPoc + 0.00) * priceStep
+// Developing levels are only needed when the developing profile is shown (pocLevel is set by the block above)
+float DPoC = na
+float DVAH = na
+float DVAL = na
+if show_dvp
+    DPoC := priceLowest + (pocLevel + .50) * priceStep
+    DVAH := priceLowest + (levelAbovePoc + 1.00) * priceStep
+    DVAL := priceLowest + (levelBelowPoc + 0.00) * priceStep
 
 var line DPoC_l = line.new(na, na, na, na, color=pocColor, width = 2)
 var line DVAH_l = line.new(na, na, na, na, color=vahColor, width = 2)
@@ -358,36 +397,6 @@ var globalcoloring = input.bool(defval=false, title='Global Coloring', tooltip='
 GlobalColor = input.color(title='', defval=color.white, inline='GC')
 
 // ════════════════════════════════════════════════════════════════════════════
-// KEY LEVELS - SECURITY DATA REQUESTS
-// ════════════════════════════════════════════════════════════════════════════
-// Optimize: Group all security requests together
-[daily_time, daily_open] = request.security(syminfo.tickerid, 'D', [time, open], lookahead=barmerge.lookahead_on)
-[dailyh_time, dailyh_open] = request.security(syminfo.tickerid, 'D', [time[1], high[1]], lookahead=barmerge.lookahead_on)
-[dailyl_time, dailyl_open] = request.security(syminfo.tickerid, 'D', [time[1], low[1]], lookahead=barmerge.lookahead_on)
-
-cdailyh_open = request.security(syminfo.tickerid, 'D', high, lookahead=barmerge.lookahead_on)
-cdailyl_open = request.security(syminfo.tickerid, 'D', low, lookahead=barmerge.lookahead_on)
-var monday_time = time
-var monday_high = high
-var monday_low = low
-
-[weekly_time, weekly_open] = request.security(syminfo.tickerid, 'W', [time, open], lookahead=barmerge.lookahead_on)
-[weeklyh_time, weeklyh_open] = request.security(syminfo.tickerid, 'W', [time[1], high[1]], lookahead=barmerge.lookahead_on)
-[weeklyl_time, weeklyl_open] = request.security(syminfo.tickerid, 'W', [time[1], low[1]], lookahead=barmerge.lookahead_on)
-
-[monthly_time, monthly_open] = request.security(syminfo.tickerid, 'M', [time, open], lookahead=barmerge.lookahead_on)
-[monthlyh_time, monthlyh_open] = request.security(syminfo.tickerid, 'M', [time[1], high[1]], lookahead=barmerge.lookahead_on)
-[monthlyl_time, monthlyl_open] = request.security(syminfo.tickerid, 'M', [time[1], low[1]], lookahead=barmerge.lookahead_on)
-
-[yearly_time, yearly_open] = request.security(syminfo.tickerid, '12M', [time, open], lookahead=barmerge.lookahead_on)
-[yearlyh_time, yearlyh_open] = request.security(syminfo.tickerid, '12M', [time, high], lookahead=barmerge.lookahead_on)
-[yearlyl_time, yearlyl_open] = request.security(syminfo.tickerid, '12M', [time, low], lookahead=barmerge.lookahead_on)
-
-[intra_time, intra_open] = request.security(syminfo.tickerid, '240', [time, open], lookahead=barmerge.lookahead_on)
-[intrah_time, intrah_open] = request.security(syminfo.tickerid, '240', [time[1], high[1]], lookahead=barmerge.lookahead_on)
-[intral_time, intral_open] = request.security(syminfo.tickerid, '240', [time[1], low[1]], lookahead=barmerge.lookahead_on)
-
-// ════════════════════════════════════════════════════════════════════════════
 // KEY LEVELS - TIMEFRAME INPUTS
 // ════════════════════════════════════════════════════════════════════════════
 var is_intra_enabled = input.bool(defval=false, title='Open', group='4H', inline='4H')
@@ -426,6 +435,44 @@ WeeklyColor = input.color(title='', defval=color.orange, group='Weekly', inline=
 MonthlyColor = input.color(title='', defval=color.teal, group='Monthly', inline='Monthlysh')
 YearlyColor = input.color(title='', defval=color.red, group='Yearly', inline='Yearlysh')
 IntraColor = input.color(title='', defval=color.orange, group='4H', inline='4Hsh')
+
+// ════════════════════════════════════════════════════════════════════════════
+// KEY LEVELS - SECURITY DATA REQUESTS
+// ════════════════════════════════════════════════════════════════════════════
+// Optimize: one tuple request per timeframe, and skip disabled timeframes completely (Pine v6 dynamic requests)
+bool need_daily = is_daily_enabled or is_dailyrange_enabled or is_dailym_enabled or is_monday_enabled or is_monday_mid
+[daily_time, daily_open, dailyh_time, dailyh_open, dailyl_time, dailyl_open, cdailyh_open, cdailyl_open] = if need_daily
+    request.security(syminfo.tickerid, 'D', [time, open, time[1], high[1], time[1], low[1], high, low], lookahead=barmerge.lookahead_on)
+else
+    [int(na), float(na), int(na), float(na), int(na), float(na), float(na), float(na)]
+
+var monday_time = time
+var monday_high = high
+var monday_low = low
+
+bool need_weekly = is_weekly_enabled or is_weeklyrange_enabled or is_weekly_mid or is_monday_enabled or is_monday_mid or (is_monthly_enabled and timeframe.isweekly)
+[weekly_time, weekly_open, weeklyh_time, weeklyh_open, weeklyl_time, weeklyl_open] = if need_weekly
+    request.security(syminfo.tickerid, 'W', [time, open, time[1], high[1], time[1], low[1]], lookahead=barmerge.lookahead_on)
+else
+    [int(na), float(na), int(na), float(na), int(na), float(na)]
+
+bool need_monthly = is_monthly_enabled or is_monthlyrange_enabled or is_monthly_mid
+[monthly_time, monthly_open, monthlyh_time, monthlyh_open, monthlyl_time, monthlyl_open] = if need_monthly
+    request.security(syminfo.tickerid, 'M', [time, open, time[1], high[1], time[1], low[1]], lookahead=barmerge.lookahead_on)
+else
+    [int(na), float(na), int(na), float(na), int(na), float(na)]
+
+bool need_yearly = is_yearly_enabled or is_yearlyrange_enabled or is_yearly_mid
+[yearly_time, yearly_open, yearlyh_time, yearlyh_open, yearlyl_time, yearlyl_open] = if need_yearly
+    request.security(syminfo.tickerid, '12M', [time, open, time, high, time, low], lookahead=barmerge.lookahead_on)
+else
+    [int(na), float(na), int(na), float(na), int(na), float(na)]
+
+bool need_intra = is_intra_enabled or is_intrarange_enabled or is_intram_enabled
+[intra_time, intra_open, intrah_time, intrah_open, intral_time, intral_open] = if need_intra
+    request.security(syminfo.tickerid, '240', [time, open, time[1], high[1], time[1], low[1]], lookahead=barmerge.lookahead_on)
+else
+    [int(na), float(na), int(na), float(na), int(na), float(na)]
 
 // ════════════════════════════════════════════════════════════════════════════
 // KEY LEVELS - TEXT LABELS
@@ -990,11 +1037,7 @@ int fvg_extend = input.int(50, "Extend FVG", minval = 0, group = 'Fair Value Gap
 // ════════════════════════════════════════════════════════════════════════════
 // Optimize: Add type declarations to all variables
 int n = bar_index
-float atr = ta.atr(200)
-float cmean_range = ta.cum(high - low) / n
-
-// HL Output function
-hl() => [high, low]
+// (removed unused ta.atr(200), ta.cum() mean range and hl() helper: they were calculated on every bar for nothing)
 
 // Get OHLC values function
 get_ohlc() => [close[1], open[1], high, low, high[2], low[2]]
@@ -1297,14 +1340,21 @@ float bearish_fvg_avg = na
 bool bullish_fvg_cnd = false
 bool bearish_fvg_cnd = false
 
-// Optimize: Get OHLC values from security request (types inferred from function return)
-[src_c1, src_o1, src_h, src_l, src_h2, src_l2] = request.security(syminfo.tickerid, fvg_tf, get_ohlc())
+// Optimize: Skip request.security when FVG is disabled or uses the chart timeframe
+[src_c1, src_o1, src_h, src_l, src_h2, src_l2] = if not show_fvg
+    [float(na), float(na), float(na), float(na), float(na), float(na)]
+else if fvg_tf == '' or fvg_tf == timeframe.period
+    [close[1], open[1], high, low, high[2], low[2]]
+else
+    request.security(syminfo.tickerid, fvg_tf, get_ohlc())
 
 if show_fvg
     // Optimize: Add type declarations and cache calculations
     float delta_per = (src_c1 - src_o1) / src_o1 * 100
     bool change_tf = timeframe.change(fvg_tf)
-    float threshold = fvg_auto ? ta.cum(math.abs(change_tf ? delta_per : 0)) / n * 2 : 0
+    // Divide by executed bars (not absolute bar_index) so auto-threshold stays accurate with calc_bars_count
+    int calc_n = n - first_calc_bar
+    float threshold = fvg_auto ? ta.cum(math.abs(change_tf ? delta_per : 0)) / calc_n * 2 : 0
 
     // Optimize: Cache threshold check for both conditions
     bool bullish_above_threshold = delta_per > threshold

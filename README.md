@@ -8,6 +8,8 @@ A professional collection of optimized Pine Script v6 indicators for comprehensi
 
 **Why two indicators?** TradingView's free (Basic) plan allows only two indicators on a chart at the same time. Abbas1 and Abbas3 each bundle several public tools into one script so that both fit within that limit.
 
+**Free plan 0.5 s execution limit:** Basic accounts now get only 0.5 s (was 20 s) to calculate a script over the chart history; heavier scripts fail with "Calculation takes too long" (RE10110). Both scripts are tuned for this (see *Performance* sections). If you still hit the limit, lower **Settings → Inputs → Calculated bars** (default 3000) or switch off features you do not use. TradingView's Pine Profiler (Pine Editor → "More" → *Enable profiler mode*) shows which lines take the most time.
+
 ---
 
 ## 📊 Abbas1 - Multi-Indicator Trading System
@@ -78,6 +80,9 @@ CME Bitcoin Futures (`CME:BTC1!`) weekend gap with 3 modes:
 
 ### Performance
 - **Pine Script v6** with modern optimized syntax
+- **Calculated bars** limited to the last 3000 bars by default (`calc_bars_count`, adjustable in Settings)
+- Order/breaker blocks, MSB lines and ranges that TradingView removes because of the drawing limits are dropped from the tracking arrays, so per-bar loops stay small on long histories
+- CME gap skips `request.security()` completely in default mode 1 (only 1 call in modes 2/3)
 - Cached calculations to reduce redundant computations
 - Optimized array operations with size caching
 - Early loop exits for improved efficiency
@@ -118,6 +123,7 @@ An advanced indicator combining Periodic Volume Profile (PVP), multi-timeframe k
 - **Visual customization**: Profile width, colors for total volume and value area
 - **Background fill** option for enhanced visibility
 - **Developing profile** (optional) with DPOC/DVAH/DVAL path plots
+- **Past Profiles to Draw** (default 2): only the most recent completed profiles are drawn as boxes (older ones would be removed by the 500-box limit anyway); POC lines are still calculated for every period
 - **Previous period** POC/VAH/VAL lines (optional)
 
 #### 2. 📍 Naked POCs (nPOCs)
@@ -224,6 +230,10 @@ Advanced institutional trading concepts:
 
 ### Performance Optimizations
 - **Pine Script v6**
+- **Calculated bars** limited to the last 3000 bars by default (`calc_bars_count`, adjustable in Settings)
+- **Conditional, batched `request.security()` calls**: one tuple request per enabled timeframe (disabled 4H/Yearly levels and chart-timeframe FVGs make zero requests — 3 calls by default instead of 18)
+- **Incremental period high/low**: no lookback loop at period start and no variable-length `ta.highest`/`ta.lowest` on every bar
+- **Past profiles** are drawn only for the most recent periods; invisible VAH/VAL lines are no longer created
 - **Range-limited volume binning**: each bar only updates the profile rows it overlaps
 - **Developing profile** is drawn only on the last bar and computed per bar only when path plots are enabled
 - **Period detection** via `timeframe.change()` instead of extra security requests
