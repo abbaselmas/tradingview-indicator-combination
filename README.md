@@ -6,7 +6,7 @@
 
 A professional collection of optimized Pine Script v6 indicators for comprehensive market analysis. This suite combines multiple powerful trading tools designed for serious traders who need precise levels, market structure, and volume analysis.
 
-**Why two indicators?** TradingView's free (Basic) plan allows only two indicators on a chart at the same time. Abbas1 and Abbas3 each bundle several public tools into one script so that both fit within that limit.
+**Why two indicators?** TradingView's free (Basic) plan allows only two indicators on a chart at the same time. Abbas1 and Abbas3 each bundle several public tools into one script so that both fit within that limit. If only one script fits on your chart, use **Abbas2**, which combines both (see *Abbas2* below).
 
 **Free plan 0.5 s execution limit:** Basic accounts now get only 0.5 s (was 20 s) to calculate a script over the chart history; heavier scripts fail with "Calculation takes too long" (RE10110). Both scripts are tuned for this (see *Performance* sections). If you still hit the limit, lower **Settings → Inputs → Calculated bars** (default 3000) or switch off features you do not use. TradingView's Pine Profiler (Pine Editor → "More" → *Enable profiler mode*) shows which lines take the most time.
 
@@ -265,12 +265,25 @@ Advanced institutional trading concepts:
 
 ---
 
+## 🧩 Abbas2 - Abbas1 + Abbas3 in One Script
+
+`Abbas2.pine` contains everything from Abbas1 and Abbas3 in a single indicator, for accounts that can only keep one script on the chart. No feature was removed and all defaults are the same as in the two separate scripts.
+
+What changed compared to running the two scripts separately:
+
+- **Renamed internals only**: Abbas1's Bollinger Band variables got a `bb_` prefix and its CME `mode` input became `cme_mode` (both names also exist in Abbas3). The BB inputs now show "Length" and "Multiplier" titles.
+- **Settings**: Abbas1's groups come first, then Abbas3's. The Key Levels display inputs (style, distance, text size, line width, global text/color) are now under a **Key Levels** group.
+- **Shared drawing limits**: both parts share one pool of 500 boxes, 500 lines and 500 labels. Abbas1 alone used TradingView's default of 50 boxes, so it can now keep more order/breaker blocks. When the pool is full, TradingView removes the oldest drawings first, and both parts already handle that. If an older volume profile looks cut off, set **Past Profiles to Draw** to 1 or lower **Number of Rows**.
+- **Execution time**: the work of both scripts now counts against one 0.5 s budget. If you get "Calculation takes too long", lower **Calculated bars** (default 3000) or turn off parts you do not use.
+
+---
+
 ## 🚀 Installation
 
 1. Open TradingView chart
 2. Click "Indicators" at the top
 3. Click "Pine Editor" at the bottom
-4. Copy the code from `Abbas1.pine` or `Abbas3.pine`
+4. Copy the code from `Abbas2.pine` (everything in one script), or from `Abbas1.pine` / `Abbas3.pine`
 5. Paste into the editor
 6. Click "Add to Chart"
 7. Configure settings to your preference
